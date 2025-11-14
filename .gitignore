@@ -1,0 +1,36 @@
+# Ambiente virtual
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
+*.pyc
+**/*.pyc
+__pycache__/
+*.pyo
+*.pyd
+
+# Arquivo CSV grande (não versionar)
+microdados_ed_basica_2023.csv
+
+# Banco de dados (opcional - descomente se não quiser versionar)
+# censoescolar.db
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Flask
+instance/
+.webassets-cache
+
+# Logs
+*.log
