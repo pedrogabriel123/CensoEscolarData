@@ -5,7 +5,7 @@ from helpers.data import getInstituicoesEnsino, saveInstituicoesEnsino
 from pathlib import Path
 import json
 import sqlite3
-
+import logging
 
 DATABASE = "censoescolar.db"
 
@@ -226,6 +226,78 @@ def get_sqlite_instituicao(id):
         return {'error': 'Instituição não encontrada'}, 404
     return jsonify(dict(instituicao)), 200
 
+# Configurar logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+
+@app.get('/instituicoesensino/ranking/<int:ano>')
+def get_ranking_por_ano(ano):
+    """Retorna ranking das top 10 instituições por ano"""
+    
+    # Validação do ano
+    if ano < 2022 or ano > 2024:
+        logging.warning(f'Ano inválido solicitado: {ano}')
+        return {'error': 'Ano deve estar entre 2022 e 2024'}, 400
+    
+    logging.info(f'Buscando ranking para o ano {ano}')
+    
+    try:
+        db = get_db()
+        cursor = db.cursor()
+        
+        # Buscar top 10 instituições do ano ordenadas por qt_mat_total
+        ranking = cursor.execute('''
+            SELECT 
+                no_entidade,
+                co_entidade,
+                no_uf,
+                sg_uf,
+                co_uf,
+                no_municipio,
+                co_municipio,
+                no_mesorregiao,
+                co_mesorregiao,
+                no_microrregiao,
+                co_microrregiao,
+                nu_ano_censo,
+                no_regiao,
+                co_regiao,
+                qt_mat_bas,
+                qt_mat_prof,
+                qt_mat_eja,
+                qt_mat_esp,
+                qt_mat_fund,
+                qt_mat_inf,
+                qt_mat_med,
+                qt_mat_zr_na,
+                qt_mat_zr_rur,
+                qt_mat_zr_urb,
+                qt_mat_total
+            FROM tb_instituicao_ranking
+            WHERE nu_ano_censo = ?
+            ORDER BY qt_mat_total DESC
+            LIMIT 10
+        ''', (ano,)).fetchall()
+        
+        if not ranking:
+            logging.info(f'Nenhum dado encontrado para o ano {ano}')
+            return {'error': f'Nenhum dado encontrado para o ano {ano}'}, 404
+        
+        # Adicionar campo nu_ranking (posição)
+        resultado = []
+        for posicao, row in enumerate(ranking, start=1):
+            item = dict(row)
+            item['nu_ranking'] = posicao
+            resultado.append(item)
+        
+        logging.info(f'Ranking retornado com sucesso: {len(resultado)} instituições')
+        return jsonify(resultado), 200
+    
+    except Exception as e:
+        logging.error(f'Erro ao buscar ranking: {e}')
+        return {'error': 'Erro interno ao buscar ranking'}, 500
 
 if __name__ == '__main__':
     # Permite executar `python app.py` para iniciar o servidor em modo de desenvolvimento
