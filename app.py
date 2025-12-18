@@ -2,31 +2,23 @@ from flask import Flask, request, jsonify, abort, g
 from models.Usuario import Usuario
 from models.InstituicaoEnsino import InstituicaoEnsino
 from helpers.data import getInstituicoesEnsino, saveInstituicoesEnsino
+from helpers.database import get_conn
+from helpers.application import app
 from pathlib import Path
 import json
-import sqlite3
+import psycopg2
 import logging
-
-DATABASE = "censoescolar.db"
-
-app = Flask(__name__)
-
-def get_db():
-    if 'db' not in g:
-        g.db = sqlite3.connect(DATABASE)
-        g.db.row_factory = sqlite3.Row
-    return g.db
-
-@app.teardown_appcontext
-def close_db(error):
-    db = g.pop('db', None)
-    if db is not None:
-        db.close()
 
 BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / 'data'
 USERS_FILE = DATA_DIR / 'usuarios.json'
 IES_FILE = DATA_DIR / 'instituicoesensino.json'
+
+# Configurar logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
 
 def read_json_file(file_path):
     """Lê um arquivo JSON e retorna seu conteúdo."""
@@ -40,6 +32,18 @@ def write_json_file(file_path, data):
     """Escreve dados em um arquivo JSON."""
     with open(file_path, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+def row_to_dict(cursor, row):
+    """Converte uma linha do cursor PostgreSQL em dicionário."""
+    if row is None:
+        return None
+    columns = [desc[0] for desc in cursor.description]
+    return dict(zip(columns, row))
+
+def rows_to_dict(cursor, rows):
+    """Converte múltiplas linhas do cursor PostgreSQL em lista de dicionários."""
+    columns = [desc[0] for desc in cursor.description]
+    return [dict(zip(columns, row)) for row in rows]
 
 
 @app.get('/')
@@ -87,7 +91,6 @@ def update_usuario(uid: int):
     users = read_json_file(USERS_FILE)
     for i, u in enumerate(users):
         if u.get('id') == uid:
-            # Atualiza apenas campos permitidos
             for k in ('nome', 'cpf', 'nascimento'):
                 if k in data:
                     u[k] = data[k]
@@ -132,7 +135,6 @@ def create_instituicao():
     if not data or not data.get('codigo') or not data.get('nome'):
         return {'error': 'payload inválido, campos obrigatórios: codigo, nome'}, 400
     ies = getInstituicoesEnsino()
-    # evitar duplicatas por codigo
     if any(str(i.codigo) == str(data['codigo']) for i in ies):
         return {'error': 'Instituição com esse codigo já existe'}, 409
     ie = InstituicaoEnsino.from_json(data)
@@ -149,7 +151,6 @@ def update_instituicao(codigo: str):
     ies = getInstituicoesEnsino()
     for i, inst in enumerate(ies):
         if str(inst.codigo) == str(codigo):
-            # Atualiza campos permissíveis
             for k in ('nome', 'co_uf', 'co_municipio', 'qt_mat_bas', 'qt_mat_prof', 'qt_mat_eja', 'qt_mat_esp'):
                 if k in data:
                     setattr(inst, k, data[k])
@@ -169,74 +170,96 @@ def delete_instituicao(codigo: str):
     return '', 204
 
 
-### Rotas SQLite
+### Rotas PostgreSQL
 
-@app.get('/sqlite/usuarios')
-def get_sqlite_usuarios():
-    db = get_db()
-    cursor = db.cursor()
-    usuarios = cursor.execute('SELECT * FROM tb_usuario').fetchall()
-    return jsonify([dict(usuario) for usuario in usuarios]), 200
 
-@app.get('/sqlite/usuarios/<int:id>')
-def get_sqlite_usuario(id):
-    db = get_db()
-    cursor = db.cursor()
-    usuario = cursor.execute('SELECT * FROM tb_usuario WHERE id = ?', (id,)).fetchone()
-    if usuario is None:
-        return {'error': 'Usuário não encontrado'}, 404
-    return jsonify(dict(usuario)), 200
-
-@app.get('/sqlite/instituicoes')
-def get_sqlite_instituicoes():
-    db = get_db()
-    cursor = db.cursor()
-    # Parâmetros de paginação
+@app.get('/postgres/usuarios')
+def get_postgres_usuarios():
     try:
-        page = int(request.args.get('page', 1))
-        per_page = int(request.args.get('per_page', 100))
-        if page < 1:
+        db = get_conn()
+        cursor = db.cursor()
+        cursor.execute('SELECT * FROM tb_usuario')
+        usuarios = cursor.fetchall()
+        return jsonify(rows_to_dict(cursor, usuarios)), 200
+    except psycopg2.Error as e:
+        logging.error(f'Erro PostgreSQL: {e}')
+        return {'error': 'Erro ao buscar usuários'}, 500
+
+
+@app.get('/postgres/usuarios/<int:id>')
+def get_postgres_usuario(id):
+    try:
+        db = get_conn()
+        cursor = db.cursor()
+        cursor.execute('SELECT * FROM tb_usuario WHERE id = %s', (id,))
+        usuario = cursor.fetchone()
+        if usuario is None:
+            return {'error': 'Usuário não encontrado'}, 404
+        return jsonify(row_to_dict(cursor, usuario)), 200
+    except psycopg2.Error as e:
+        logging.error(f'Erro PostgreSQL: {e}')
+        return {'error': 'Erro ao buscar usuário'}, 500
+
+
+@app.get('/postgres/instituicoes')
+def get_postgres_instituicoes():
+    try:
+        db = get_conn()
+        cursor = db.cursor()
+        # Parâmetros de paginação
+        try:
+            page = int(request.args.get('page', 1))
+            per_page = int(request.args.get('per_page', 100))
+            if page < 1:
+                page = 1
+            if per_page < 1 or per_page > 500:
+                per_page = 100
+        except Exception:
             page = 1
-        if per_page < 1 or per_page > 500:
             per_page = 100
-    except Exception:
-        page = 1
-        per_page = 100
-    offset = (page - 1) * per_page
-    # Consulta paginada
-    instituicoes = cursor.execute(
-        'SELECT * FROM tb_instituicao LIMIT ? OFFSET ?', (per_page, offset)
-    ).fetchall()
-    # Total de registros
-    total = cursor.execute('SELECT COUNT(*) FROM tb_instituicao').fetchone()[0]
-    return jsonify({
-        'instituicoes': [dict(inst) for inst in instituicoes],
-        'page': page,
-        'per_page': per_page,
-        'total': total,
-        'total_pages': (total // per_page) + (1 if total % per_page else 0)
-    }), 200
+        offset = (page - 1) * per_page
+        
+        # Consulta paginada
+        cursor.execute('SELECT * FROM tb_instituicao LIMIT %s OFFSET %s', (per_page, offset))
+        columns = [desc[0] for desc in cursor.description]
+        instituicoes = cursor.fetchall()
+        instituicoes_dict = [dict(zip(columns, row)) for row in instituicoes]
 
-@app.get('/sqlite/instituicoes/<int:id>')
-def get_sqlite_instituicao(id):
-    db = get_db()
-    cursor = db.cursor()
-    instituicao = cursor.execute('SELECT * FROM tb_instituicao WHERE id = ?', (id,)).fetchone()
-    if instituicao is None:
-        return {'error': 'Instituição não encontrada'}, 404
-    return jsonify(dict(instituicao)), 200
+        # Total de registros
+        cursor.execute('SELECT COUNT(*) FROM tb_instituicao')
+        total = cursor.fetchone()[0]
+        
+        return jsonify({
+            'instituicoes': instituicoes_dict,
+            'page': page,
+            'per_page': per_page,
+            'total': total,
+            'total_pages': (total // per_page) + (1 if total % per_page else 0)
+        }), 200
+    except psycopg2.Error as e:
+        logging.error(f'Erro PostgreSQL: {e}')
+        return {'error': 'Erro ao buscar instituições'}, 500
 
-# Configurar logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
 
-@app.get('/instituicoesensino/ranking/<int:ano>')
+@app.get('/postgres/instituicoes/<int:id>')
+def get_postgres_instituicao(id):
+    try:
+        db = get_conn()
+        cursor = db.cursor()
+        cursor.execute('SELECT * FROM tb_instituicao WHERE id = %s', (id,))
+        instituicao = cursor.fetchone()
+        if instituicao is None:
+            return {'error': 'Instituição não encontrada'}, 404
+        return jsonify(row_to_dict(cursor, instituicao)), 200
+    except psycopg2.Error as e:
+        logging.error(f'Erro PostgreSQL: {e}')
+        return {'error': 'Erro ao buscar instituição'}, 500
+
+
+@app.get('/postgres/ranking/<int:ano>')
 def get_ranking_por_ano(ano):
     """Retorna ranking das top 10 instituições por ano"""
     
-    # Validação do ano
     if ano < 2022 or ano > 2024:
         logging.warning(f'Ano inválido solicitado: {ano}')
         return {'error': 'Ano deve estar entre 2022 e 2024'}, 400
@@ -244,11 +267,10 @@ def get_ranking_por_ano(ano):
     logging.info(f'Buscando ranking para o ano {ano}')
     
     try:
-        db = get_db()
+        db = get_conn()
         cursor = db.cursor()
         
-        # Buscar top 10 instituições do ano ordenadas por qt_mat_total
-        ranking = cursor.execute('''
+        cursor.execute('''
             SELECT 
                 no_entidade,
                 co_entidade,
@@ -276,29 +298,32 @@ def get_ranking_por_ano(ano):
                 qt_mat_zr_urb,
                 qt_mat_total
             FROM tb_instituicao_ranking
-            WHERE nu_ano_censo = ?
+            WHERE nu_ano_censo = %s
             ORDER BY qt_mat_total DESC
             LIMIT 10
-        ''', (ano,)).fetchall()
+        ''', (ano,))
+        
+        ranking = cursor.fetchall()
         
         if not ranking:
             logging.info(f'Nenhum dado encontrado para o ano {ano}')
             return {'error': f'Nenhum dado encontrado para o ano {ano}'}, 404
         
-        # Adicionar campo nu_ranking (posição)
+        # Converter para dicionário e adicionar posição
         resultado = []
+        columns = [desc[0] for desc in cursor.description]
         for posicao, row in enumerate(ranking, start=1):
-            item = dict(row)
+            item = dict(zip(columns, row))
             item['nu_ranking'] = posicao
             resultado.append(item)
         
         logging.info(f'Ranking retornado com sucesso: {len(resultado)} instituições')
         return jsonify(resultado), 200
     
-    except Exception as e:
-        logging.error(f'Erro ao buscar ranking: {e}')
+    except psycopg2.Error as e:
+        logging.error(f'Erro PostgreSQL: {e}')
         return {'error': 'Erro interno ao buscar ranking'}, 500
 
+
 if __name__ == '__main__':
-    # Permite executar `python app.py` para iniciar o servidor em modo de desenvolvimento
     app.run(debug=True)
